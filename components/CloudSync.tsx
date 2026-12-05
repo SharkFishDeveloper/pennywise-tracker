@@ -186,21 +186,20 @@ async function pull(force = false) {
     const remoteAt = Number(result.updatedAt) || 0;
     const localAt = readTime(email);
     const localSnapshot = await readSnapshot();
-    const localEmpty = !hasData(localSnapshot);
+    const localHasData = hasData(localSnapshot);
+    const remoteHasData = isSnapshot(remote) && hasData(remote);
 
     if (state.dirty) return;
 
-    if (isSnapshot(remote) && (remoteAt > localAt || localEmpty)) {
+    if (remoteHasData && (remoteAt > localAt || !localHasData)) {
       await applySnapshot(remote);
       writeTime(email, remoteAt);
       state.lastHash = await hashSnapshot(remote);
       writeHash(email, state.lastHash);
       setStatus("saved", "Restored from cloud");
-    } else if (!remote && localAt === 0 && hasData(localSnapshot)) {
+    } else if (localHasData && (!remoteHasData || remoteAt < localAt)) {
       state.dirty = true;
-      await push();
-    } else if (remoteAt < localAt && hasData(localSnapshot)) {
-      state.dirty = true;
+      state.lastHash = null;
       await push();
     }
   } catch {
@@ -216,16 +215,18 @@ async function setup(email: string | null) {
   }
   clearTimers();
   const previous = window.localStorage.getItem(ACCOUNT_KEY);
-  if (previous && previous !== email) {
+  // Only wipe local data when a *different* account signs in. Signing out (or
+  // an expired session) must never delete local data, otherwise a lost or
+  // delayed cloud copy leaves the user with nothing after signing back in.
+  const accountChanged = Boolean(previous && email && previous !== email);
+  if (accountChanged) {
     await clearLocalData();
   }
-  if (!email) {
-    window.localStorage.removeItem(ACCOUNT_KEY);
-  } else {
+  if (email) {
     window.localStorage.setItem(ACCOUNT_KEY, email);
   }
   state.email = email;
-  state.dirty = keepDirty && !state.pushing;
+  state.dirty = accountChanged ? false : keepDirty && !state.pushing;
   state.firstDirtyAt = state.dirty ? Date.now() : 0;
   state.lastPullAt = 0;
   state.lastHash = email ? readHash(email) : null;
