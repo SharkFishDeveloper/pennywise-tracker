@@ -38,12 +38,23 @@ export class ReportPdf {
     this.y = margin;
   }
 
-  private ensure(space: number) {
+  ensure(space: number) {
     if (this.y + space > this.height - this.margin) {
       this.pages.push([]);
       this.pageIndex += 1;
       this.y = this.margin;
     }
+  }
+
+  pageBreak() {
+    this.pages.push([]);
+    this.pageIndex += 1;
+    this.y = this.margin;
+    return this;
+  }
+
+  get remaining() {
+    return this.height - this.margin - this.y;
   }
 
   private push(op: string) {

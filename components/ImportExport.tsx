@@ -535,9 +535,9 @@ const ImportExport = ({
       const totalChangePct =
         previousTotal > 0 ? (totalChange / previousTotal) * 100 : null;
 
-      doc.gap(10);
+      doc.pageBreak();
       doc.text(monthLabelOf(key), { size: 14, bold: true });
-      doc.gap(10);
+      doc.gap(20);
       doc.text(`Total expenses: ${money(monthTotal)}`, {
         size: 10,
         color: GRAY_PDF,
@@ -596,6 +596,9 @@ const ImportExport = ({
         doc.gap(15);
       });
 
+      // Keep the comparison block together; move it to a fresh page when the
+      // current page is running low on space.
+      doc.ensure(110);
       doc.gap(18);
       doc.text(`Compared with ${monthLabelOf(previousKey)}`, {
         size: 11,
@@ -648,6 +651,8 @@ const ImportExport = ({
         );
       });
 
+      // Don't leave the category heading stranded at the bottom of a page.
+      doc.ensure(110);
       doc.text("Categories", { size: 11, bold: true });
       doc.gap(16);
       doc.text("Category", {
@@ -740,6 +745,7 @@ const ImportExport = ({
         .filter((entry) => entry.spent > entry.budget.amount);
 
       if (exceededBudgets.length > 0) {
+        doc.ensure(110);
         doc.gap(10);
         doc.text("Budgets exceeded", { size: 11, bold: true });
         doc.gap(16);
