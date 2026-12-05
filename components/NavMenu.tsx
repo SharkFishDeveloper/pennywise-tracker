@@ -23,6 +23,7 @@ const NavMenu = () => {
   const [email, setEmail] = useState<string | null>(null);
   const [status, setStatus] = useState("");
   const [position, setPosition] = useState({ top: 0, right: 0 });
+  const emailRef = useRef<string | null>(null);
   const container = useRef<HTMLDivElement>(null);
   const button = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLDivElement>(null);
@@ -31,7 +32,17 @@ const NavMenu = () => {
 
   useEffect(() => {
     setMounted(true);
-    void fetchAuthState().then((state) => setEmail(state.email));
+    void fetchAuthState().then((state) => {
+      emailRef.current = state.email;
+      setEmail(state.email);
+    });
+    // The navbar stays mounted across navigations, so it must react to auth
+    // changes (sign in/out) instead of relying on the one-time fetch above.
+    const onAuth = (event: Event) => {
+      const next = (event as CustomEvent<{ email?: string | null }>).detail?.email ?? null;
+      emailRef.current = next;
+      setEmail(next);
+    };
     const onStatus = (event: Event) => {
       const detail = (event as CustomEvent<{ status?: string; detail?: string }>).detail;
       if (detail?.status === "saving") setStatus("Saving...");
@@ -40,8 +51,35 @@ const NavMenu = () => {
       else if (detail?.status === "error") setStatus(detail.detail ?? "Sync error");
       else setStatus("");
     };
+    window.addEventListener(AUTH_EVENT, onAuth);
     window.addEventListener(SYNC_STATUS_EVENT, onStatus);
-    return () => window.removeEventListener(SYNC_STATUS_EVENT, onStatus);
+    return () => {
+      window.removeEventListener(AUTH_EVENT, onAuth);
+      window.removeEventListener(SYNC_STATUS_EVENT, onStatus);
+    };
+  }, []);
+
+  useEffect(() => {
+    // Revalidate when the tab regains focus so a login/logout or an expired
+    // session in another tab is reflected without a full page reload. If the
+    // revalidation finds a different account, notify the rest of the app.
+    const refresh = () => {
+      if (document.visibilityState === "hidden") return;
+      void fetchAuthState(true).then((state) => {
+        const changed = emailRef.current !== state.email;
+        emailRef.current = state.email;
+        setEmail(state.email);
+        if (changed) {
+          window.dispatchEvent(new CustomEvent(AUTH_EVENT, { detail: { email: state.email } }));
+        }
+      });
+    };
+    window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", refresh);
+    };
   }, []);
 
   useEffect(() => {
@@ -94,6 +132,7 @@ const NavMenu = () => {
     } finally {
       setAuthState({ email: null, configured: true });
       window.dispatchEvent(new CustomEvent(AUTH_EVENT, { detail: { email: null } }));
+      emailRef.current = null;
       setEmail(null);
       setOpen(false);
       router.push("/login");

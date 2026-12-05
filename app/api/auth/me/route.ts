@@ -10,6 +10,8 @@ export async function GET(request: Request) {
     return NextResponse.json({ email: user?.email ?? null, configured: true });
   } catch (error) {
     console.error("Auth check failed:", error);
-    return NextResponse.json({ email: null, configured: true });
+    // Signal a failed check instead of "signed out"; the client keeps its last
+    // known auth state rather than flipping a signed-in user to signed-out.
+    return NextResponse.json({ error: "Auth check failed." }, { status: 500 });
   }
 }
