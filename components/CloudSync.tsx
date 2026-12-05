@@ -18,9 +18,9 @@ import {
   supportsCompression,
 } from "@/lib/cloud-sync";
 
-const PUSH_DELAY = 5_000;
-const MAX_WAIT = 60_000;
-const PULL_COOLDOWN = 60_000;
+const PUSH_DELAY = 10_000;
+const MAX_WAIT = 120_000;
+const PULL_COOLDOWN = 120_000;
 const ACCOUNT_KEY = "pennywise.cloud.account";
 
 type Status = "idle" | "pending" | "saving" | "saved" | "error";
@@ -34,6 +34,7 @@ const state = {
   lastPullAt: 0,
   lastHash: null as string | null,
   pushing: false,
+  pulling: false,
 };
 
 function setStatus(status: Status, detail?: string) {
@@ -42,17 +43,20 @@ function setStatus(status: Status, detail?: string) {
   );
 }
 
-function timeKey(email: string) {
-  return `pennywise.cloud.time.${email}`;
+// Server-assigned version of the last snapshot this client has seen. Using the
+// server's value (never the local clock) keeps pull/push comparisons correct
+// across devices whose clocks disagree.
+function versionKey(email: string) {
+  return `pennywise.cloud.version.${email}`;
 }
 
-function readTime(email: string) {
-  const value = Number(window.localStorage.getItem(timeKey(email)));
+function readVersion(email: string) {
+  const value = Number(window.localStorage.getItem(versionKey(email)));
   return Number.isFinite(value) ? value : 0;
 }
 
-function writeTime(email: string, value: number) {
-  window.localStorage.setItem(timeKey(email), String(value));
+function writeVersion(email: string, value: number) {
+  window.localStorage.setItem(versionKey(email), String(value));
 }
 
 function readHash(email: string) {
@@ -102,8 +106,10 @@ async function runPush() {
       setStatus("saved", "Already up to date");
       return;
     }
-    const updatedAt = Date.now();
-    const body = JSON.stringify({ ...(await encodePayload(payload)), updatedAt });
+    // Tell the server which version this change is based on so it can reject
+    // the write instead of silently overwriting a newer cloud snapshot.
+    const baseVersion = readVersion(email);
+    const body = JSON.stringify({ ...(await encodePayload(payload)), baseVersion });
     const response = await fetch("/api/sync", {
       method: "PUT",
       headers: {
@@ -125,12 +131,12 @@ async function runPush() {
       const remote = await decodePayload(result);
       if (!isSnapshot(remote)) throw new Error("Invalid cloud snapshot");
       await applySnapshot(remote);
-      writeTime(email, Number(result.updatedAt) || Date.now());
+      writeVersion(email, Number(result.updatedAt) || baseVersion);
       state.lastHash = await hashSnapshot(remote);
       writeHash(email, state.lastHash);
       setStatus("saved", "Updated from cloud");
     } else {
-      writeTime(email, Number(result.updatedAt) || updatedAt);
+      writeVersion(email, Number(result.updatedAt) || baseVersion);
       state.lastHash = hash;
       writeHash(email, hash);
       setStatus("saved");
@@ -153,7 +159,6 @@ function schedulePush() {
     setStatus("pending");
     return;
   }
-  writeTime(state.email, Date.now());
   setStatus("pending");
 
   if (state.timer) clearTimeout(state.timer);
@@ -167,43 +172,64 @@ function schedulePush() {
 
 async function pull(force = false) {
   const email = state.email;
-  if (!email || state.pushing) return;
+  if (!email || state.pushing || state.pulling) return;
+  // Local edits are waiting to be pushed; a read now would just be discarded.
+  if (state.dirty) return;
   if (!force && Date.now() - state.lastPullAt < PULL_COOLDOWN) return;
   state.lastPullAt = Date.now();
 
+  state.pulling = true;
   try {
-    const response = await fetch("/api/sync", {
+    const localSnapshot = await readSnapshot();
+    const localHasData = hasData(localSnapshot);
+    const version = readVersion(email);
+    // When there is nothing local to protect, ask for the full snapshot so an
+    // empty/evicted database can be rebuilt from the cloud.
+    const since = localHasData ? version : 0;
+    const response = await fetch(`/api/sync${since ? `?since=${since}` : ""}`, {
       cache: "no-store",
       headers: supportsCompression() ? { "X-Sync-Gzip": "1" } : {},
     });
     if (!response.ok) throw new Error("Cloud load failed");
     const result = (await response.json()) as {
+      unchanged?: boolean;
       payload?: unknown;
       compressed?: string;
       updatedAt?: number;
     };
-    const remote = await decodePayload(result);
+
+    if (result.unchanged) {
+      writeVersion(email, Number(result.updatedAt) || version);
+      return;
+    }
+
     const remoteAt = Number(result.updatedAt) || 0;
-    const localAt = readTime(email);
-    const localSnapshot = await readSnapshot();
-    const localHasData = hasData(localSnapshot);
-    const remoteHasData = isSnapshot(remote) && hasData(remote);
+    const remote = await decodePayload(result);
 
     if (state.dirty) return;
 
-    if (remoteHasData && (remoteAt > localAt || !localHasData)) {
-      await applySnapshot(remote);
-      writeTime(email, remoteAt);
-      state.lastHash = await hashSnapshot(remote);
-      writeHash(email, state.lastHash);
-      setStatus("saved", "Restored from cloud");
-    } else if (localHasData && (!remoteHasData || remoteAt < localAt)) {
+    if (remoteAt > 0 && isSnapshot(remote)) {
+      if (hasData(remote)) {
+        await applySnapshot(remote);
+        writeVersion(email, remoteAt);
+        state.lastHash = await hashSnapshot(remote);
+        writeHash(email, state.lastHash);
+        setStatus("saved", "Restored from cloud");
+      } else if (localHasData) {
+        state.dirty = true;
+        state.lastHash = null;
+        await push();
+      }
+    } else if (remoteAt === 0 && localHasData) {
+      // No cloud snapshot yet: seed it from the local database.
       state.dirty = true;
       state.lastHash = null;
       await push();
     }
   } catch {
     setStatus("error", "Cloud load failed");
+  } finally {
+    state.pulling = false;
   }
 }
 
@@ -226,17 +252,38 @@ async function setup(email: string | null) {
     window.localStorage.setItem(ACCOUNT_KEY, email);
   }
   state.email = email;
-  state.dirty = accountChanged ? false : keepDirty && !state.pushing;
-  state.firstDirtyAt = state.dirty ? Date.now() : 0;
   state.lastPullAt = 0;
-  state.lastHash = email ? readHash(email) : null;
   state.pushing = false;
+  state.pulling = false;
+  state.firstDirtyAt = 0;
 
   if (!email) {
+    state.dirty = false;
+    state.lastHash = null;
     setStatus("idle");
     return;
   }
-  if (state.dirty) await push();
+
+  // Detect unsaved local changes by comparing the database to the hash of the
+  // last snapshot we synced. This survives reloads without relying on a clock.
+  const localSnapshot = await readSnapshot();
+  const localHasData = hasData(localSnapshot);
+  const syncedHash = readHash(email);
+  state.lastHash = syncedHash;
+
+  let dirty: boolean;
+  if (accountChanged) {
+    dirty = false;
+  } else if (localHasData) {
+    dirty = (await hashSnapshot(localSnapshot)) !== syncedHash;
+  } else {
+    dirty = keepDirty;
+  }
+
+  state.dirty = dirty;
+  state.firstDirtyAt = dirty ? Date.now() : 0;
+
+  if (dirty) await push();
   else await pull(true);
 }
 

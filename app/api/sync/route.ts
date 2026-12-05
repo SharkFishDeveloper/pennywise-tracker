@@ -42,6 +42,7 @@ export async function GET(request: Request) {
   const user = await requireUser(request);
   if (!user) return NextResponse.json({ error: "Not signed in." }, { status: 401 });
   const gzip = wantsGzip(request);
+  const since = Number(new URL(request.url).searchParams.get("since")) || 0;
 
   try {
     const rows = await query(
@@ -50,8 +51,13 @@ export async function GET(request: Request) {
     );
     const row = rows[0];
     if (!row) return NextResponse.json(snapshotResponse(null, 0, gzip));
+    const updatedAt = Number(row.updated_at) || 0;
+    // The caller already has this version, so skip sending the payload.
+    if (updatedAt <= since) {
+      return NextResponse.json({ unchanged: true, updatedAt });
+    }
     return NextResponse.json(
-      snapshotResponse(parseSnapshot(String(row.payload)), Number(row.updated_at), gzip),
+      snapshotResponse(parseSnapshot(String(row.payload)), updatedAt, gzip),
     );
   } catch (error) {
     console.error("Sync read failed:", error);
@@ -66,7 +72,7 @@ export async function PUT(request: Request) {
   const body = (await request.json().catch(() => ({}))) as {
     payload?: unknown;
     compressed?: string;
-    updatedAt?: unknown;
+    baseVersion?: unknown;
   };
 
   let source: unknown = body.payload;
@@ -84,36 +90,66 @@ export async function PUT(request: Request) {
     return NextResponse.json({ error: "Invalid snapshot." }, { status: 400 });
   }
 
-  const updatedAt = typeof body.updatedAt === "number" && Number.isFinite(body.updatedAt)
-    ? body.updatedAt
-    : Date.now();
+  const baseVersion = typeof body.baseVersion === "number" && Number.isFinite(body.baseVersion)
+    ? body.baseVersion
+    : 0;
+  // The server owns the version so devices with skewed clocks never reject a
+  // newer edit. MAX(...) guarantees the version always moves forward.
+  const updatedAt = Date.now();
   const payload = JSON.stringify(source);
   if (payload.length > PLAIN_LIMIT) {
     return NextResponse.json({ error: "Snapshot is too large." }, { status: 413 });
   }
 
   try {
+    // Single round-trip fast path: only write when the client is updating the
+    // version it last saw and the payload actually changed.
+    const written = await query(
+      `INSERT INTO snapshots (user_id, payload, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(user_id) DO UPDATE SET
+         payload = excluded.payload,
+         updated_at = MAX(excluded.updated_at, snapshots.updated_at + 1)
+       WHERE snapshots.updated_at = ?
+         AND snapshots.payload IS NOT excluded.payload
+       RETURNING updated_at`,
+      [user.id, payload, updatedAt, baseVersion],
+    );
+    if (written.length) {
+      return NextResponse.json({
+        ok: true,
+        updatedAt: Number(written[0].updated_at) || updatedAt,
+      });
+    }
+
+    // Nothing was written: either the data is identical or the client is
+    // stale. Look up the current row to tell the two apart.
     const rows = await query(
       "SELECT payload, updated_at FROM snapshots WHERE user_id = ?",
       [user.id],
     );
     const current = rows[0];
-    const currentAt = current ? Number(current.updated_at) : 0;
-    if (current && String(current.payload) === payload) {
-      return NextResponse.json({ ok: true, updatedAt: currentAt });
-    }
-    if (current && updatedAt <= currentAt) {
+    if (!current) {
+      const inserted = await query(
+        `INSERT INTO snapshots (user_id, payload, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(user_id) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at
+         RETURNING updated_at`,
+        [user.id, payload, updatedAt],
+      );
       return NextResponse.json({
-        ok: false,
-        ...snapshotResponse(parseSnapshot(String(current.payload)), currentAt, wantsGzip(request)),
+        ok: true,
+        updatedAt: Number(inserted[0]?.updated_at) || updatedAt,
       });
     }
-
-    await query(
-      "INSERT INTO snapshots (user_id, payload, updated_at) VALUES (?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at",
-      [user.id, payload, updatedAt],
-    );
-    return NextResponse.json({ ok: true, updatedAt });
+    const currentAt = Number(current.updated_at) || 0;
+    if (String(current.payload) === payload) {
+      return NextResponse.json({ ok: true, updatedAt: currentAt });
+    }
+    return NextResponse.json({
+      ok: false,
+      ...snapshotResponse(parseSnapshot(String(current.payload)), currentAt, wantsGzip(request)),
+    });
   } catch (error) {
     console.error("Sync write failed:", error);
     return NextResponse.json({ error: "Could not save the cloud snapshot." }, { status: 500 });
