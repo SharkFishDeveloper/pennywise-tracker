@@ -50,9 +50,20 @@ function versionKey(email: string) {
   return `pennywise.cloud.version.${email}`;
 }
 
+function hasVersion(email: string) {
+  return window.localStorage.getItem(versionKey(email)) !== null;
+}
+
 function readVersion(email: string) {
-  const value = Number(window.localStorage.getItem(versionKey(email)));
-  return Number.isFinite(value) ? value : 0;
+  const raw = window.localStorage.getItem(versionKey(email));
+  if (raw !== null) {
+    const value = Number(raw);
+    return Number.isFinite(value) ? value : 0;
+  }
+  // Existing users have a timestamp from the old protocol; seed from it so the
+  // first sync after upgrading does not look like a brand new account.
+  const legacy = Number(window.localStorage.getItem(`pennywise.cloud.time.${email}`));
+  return Number.isFinite(legacy) ? legacy : 0;
 }
 
 function writeVersion(email: string, value: number) {
@@ -109,7 +120,16 @@ async function runPush() {
     // Tell the server which version this change is based on so it can reject
     // the write instead of silently overwriting a newer cloud snapshot.
     const baseVersion = readVersion(email);
-    const body = JSON.stringify({ ...(await encodePayload(payload)), baseVersion });
+    // Before the first successful sync under the versioned protocol there is no
+    // reliable base (the cloud may still hold an old-clock timestamp), so keep
+    // the local snapshot instead of adopting the remote one. Without this the
+    // first push conflicts and a budget-less remote snapshot wipes local data.
+    const firstSync = !hasVersion(email);
+    const body = JSON.stringify({
+      ...(await encodePayload(payload)),
+      baseVersion,
+      ...(firstSync ? { force: true } : {}),
+    });
     const response = await fetch("/api/sync", {
       method: "PUT",
       headers: {

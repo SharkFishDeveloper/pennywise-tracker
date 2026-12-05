@@ -73,6 +73,7 @@ export async function PUT(request: Request) {
     payload?: unknown;
     compressed?: string;
     baseVersion?: unknown;
+    force?: unknown;
   };
 
   let source: unknown = body.payload;
@@ -101,20 +102,36 @@ export async function PUT(request: Request) {
     return NextResponse.json({ error: "Snapshot is too large." }, { status: 413 });
   }
 
+  // Clients upgrading from the old protocol have no reliable base version yet,
+  // so they may ask to force their local snapshot in rather than lose it. This
+  // still skips no-op writes via the payload comparison.
+  const force = body.force === true;
+
   try {
     // Single round-trip fast path: only write when the client is updating the
     // version it last saw and the payload actually changed.
-    const written = await query(
-      `INSERT INTO snapshots (user_id, payload, updated_at)
-       VALUES (?, ?, ?)
-       ON CONFLICT(user_id) DO UPDATE SET
-         payload = excluded.payload,
-         updated_at = MAX(excluded.updated_at, snapshots.updated_at + 1)
-       WHERE snapshots.updated_at = ?
-         AND snapshots.payload IS NOT excluded.payload
-       RETURNING updated_at`,
-      [user.id, payload, updatedAt, baseVersion],
-    );
+    const written = force
+      ? await query(
+          `INSERT INTO snapshots (user_id, payload, updated_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(user_id) DO UPDATE SET
+             payload = excluded.payload,
+             updated_at = MAX(excluded.updated_at, snapshots.updated_at + 1)
+           WHERE snapshots.payload IS NOT excluded.payload
+           RETURNING updated_at`,
+          [user.id, payload, updatedAt],
+        )
+      : await query(
+          `INSERT INTO snapshots (user_id, payload, updated_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(user_id) DO UPDATE SET
+             payload = excluded.payload,
+             updated_at = MAX(excluded.updated_at, snapshots.updated_at + 1)
+           WHERE snapshots.updated_at = ?
+             AND snapshots.payload IS NOT excluded.payload
+           RETURNING updated_at`,
+          [user.id, payload, updatedAt, baseVersion],
+        );
     if (written.length) {
       return NextResponse.json({
         ok: true,
